@@ -29,10 +29,10 @@
 // the signed/phased norm reduces to dsign for real T.
 namespace vnl_qr_detail
 {
-// Per-type wrappers over the retained netlib BLAS kernels (inc=1), so the
-// arithmetic is the SAME compiled code the netlib LINPACK qrdc/qrsl used --
-// byte-identical results. std::complex<{float,double}> is layout-compatible
-// with v3p_netlib_{complex,doublecomplex} (two reals), so pointers reinterpret.
+// Real types use the netlib BLAS kernels (inc=1), the code LINPACK qrdc/qrsl ran.
+// Complex kernels are C++ ports of the f2c BLAS in the same operation order:
+// passing std::complex storage to the f2c {r,i} struct is an aliasing
+// violation that GCC LTO miscompiles.
 inline float
 blas_nrm2(long n, const float * x)
 {
@@ -45,17 +45,34 @@ blas_nrm2(long n, const double * x)
   long i = 1;
   return v3p_netlib_dnrm2_(&n, const_cast<double *>(x), &i);
 }
-inline float
-blas_nrm2(long n, const std::complex<float> * x)
+template <class R>
+R
+blas_nrm2(long n, const std::complex<R> * x)
 {
-  long i = 1;
-  return static_cast<float>(v3p_netlib_scnrm2_(&n, (v3p_netlib_complex *)const_cast<std::complex<float> *>(x), &i));
-}
-inline double
-blas_nrm2(long n, const std::complex<double> * x)
-{
-  long i = 1;
-  return v3p_netlib_dznrm2_(&n, (v3p_netlib_doublecomplex *)const_cast<std::complex<double> *>(x), &i);
+  R          scale = 0;
+  R          ssq = 1;
+  const auto accumulate = [&](R v) {
+    if (v == R(0))
+      return;
+    const R temp = std::abs(v);
+    if (scale < temp)
+    {
+      const R r = scale / temp;
+      ssq = ssq * (r * r) + R(1);
+      scale = temp;
+    }
+    else
+    {
+      const R r = temp / scale;
+      ssq += r * r;
+    }
+  };
+  for (long i = 0; i < n; ++i)
+  {
+    accumulate(x[i].real());
+    accumulate(x[i].imag());
+  }
+  return static_cast<R>(static_cast<double>(scale) * std::sqrt(static_cast<double>(ssq)));
 }
 
 // conj(x).y (ddot for real, zdotc for complex).
@@ -71,23 +88,24 @@ blas_dotc(long n, const double * x, const double * y)
   long i = 1;
   return v3p_netlib_ddot_(&n, const_cast<double *>(x), &i, const_cast<double *>(y), &i);
 }
-inline std::complex<float>
-blas_dotc(long n, const std::complex<float> * x, const std::complex<float> * y)
+template <class R>
+std::complex<R>
+blas_dotc(long n, const std::complex<R> * x, const std::complex<R> * y)
 {
-  long               i = 1;
-  v3p_netlib_complex r;
-  v3p_netlib_cdotc_(&r, &n, (v3p_netlib_complex *)const_cast<std::complex<float> *>(x), &i,
-                    (v3p_netlib_complex *)const_cast<std::complex<float> *>(y), &i);
-  return r;
-}
-inline std::complex<double>
-blas_dotc(long n, const std::complex<double> * x, const std::complex<double> * y)
-{
-  long                     i = 1;
-  v3p_netlib_doublecomplex r;
-  v3p_netlib_zdotc_(&r, &n, (v3p_netlib_doublecomplex *)const_cast<std::complex<double> *>(x), &i,
-                    (v3p_netlib_doublecomplex *)const_cast<std::complex<double> *>(y), &i);
-  return r;
+  R tr = 0;
+  R ti = 0;
+  for (long i = 0; i < n; ++i)
+  {
+    const R xr = x[i].real();
+    const R xi = -x[i].imag();
+    const R yr = y[i].real();
+    const R yi = y[i].imag();
+    const R pr = xr * yr - xi * yi;
+    const R pi = xr * yi + xi * yr;
+    tr = tr + pr;
+    ti = ti + pi;
+  }
+  return { tr, ti };
 }
 
 // y += a*x.
@@ -103,20 +121,22 @@ blas_axpy(long n, double a, const double * x, double * y)
   long i = 1;
   v3p_netlib_daxpy_(&n, &a, const_cast<double *>(x), &i, y, &i);
 }
-inline void
-blas_axpy(long n, std::complex<float> a, const std::complex<float> * x, std::complex<float> * y)
+template <class R>
+void
+blas_axpy(long n, std::complex<R> a, const std::complex<R> * x, std::complex<R> * y)
 {
-  long i = 1;
-  v3p_netlib_caxpy_(&n, (v3p_netlib_complex *)&a, (v3p_netlib_complex *)const_cast<std::complex<float> *>(x), &i,
-                    (v3p_netlib_complex *)y, &i);
-}
-inline void
-blas_axpy(long n, std::complex<double> a, const std::complex<double> * x, std::complex<double> * y)
-{
-  long i = 1;
-  v3p_netlib_zaxpy_(&n, (v3p_netlib_doublecomplex *)&a,
-                    (v3p_netlib_doublecomplex *)const_cast<std::complex<double> *>(x), &i,
-                    (v3p_netlib_doublecomplex *)y, &i);
+  const R ar = a.real();
+  const R ai = a.imag();
+  if (std::abs(ar) + std::abs(ai) == R(0))
+    return;
+  for (long i = 0; i < n; ++i)
+  {
+    const R xr = x[i].real();
+    const R xi = x[i].imag();
+    const R pr = ar * xr - ai * xi;
+    const R pi = ar * xi + ai * xr;
+    y[i] = std::complex<R>(y[i].real() + pr, y[i].imag() + pi);
+  }
 }
 
 // x *= a.
@@ -132,17 +152,18 @@ blas_scal(long n, double a, double * x)
   long i = 1;
   v3p_netlib_dscal_(&n, &a, x, &i);
 }
-inline void
-blas_scal(long n, std::complex<float> a, std::complex<float> * x)
+template <class R>
+void
+blas_scal(long n, std::complex<R> a, std::complex<R> * x)
 {
-  long i = 1;
-  v3p_netlib_cscal_(&n, (v3p_netlib_complex *)&a, (v3p_netlib_complex *)x, &i);
-}
-inline void
-blas_scal(long n, std::complex<double> a, std::complex<double> * x)
-{
-  long i = 1;
-  v3p_netlib_zscal_(&n, (v3p_netlib_doublecomplex *)&a, (v3p_netlib_doublecomplex *)x, &i);
+  const R ar = a.real();
+  const R ai = a.imag();
+  for (long i = 0; i < n; ++i)
+  {
+    const R xr = x[i].real();
+    const R xi = x[i].imag();
+    x[i] = std::complex<R>(ar * xr - ai * xi, ar * xi + ai * xr);
+  }
 }
 
 // Magnitude / division reproducing the libf2c helpers (f__cabs, z_div/c_div)
