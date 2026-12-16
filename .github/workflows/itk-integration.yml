@@ -1,0 +1,119 @@
+name: ITK integration
+
+# Import this vxl commit into ITK with ITK's own UpdateFromUpstream.sh, build
+# ITKVNL and ITKOptimizers (the main vnl_algo user) before and after the
+# import, fail on new compiler warnings, and run the two modules' tests.
+
+on:
+  pull_request:
+  push:
+    branches:
+      - 'for/itk-vxl-master*'
+  workflow_dispatch:
+    inputs:
+      itk_ref:
+        description: 'ITK branch, tag, or commit to import into'
+        default: 'main'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: '${{ github.workflow }}@${{ github.head_ref || github.ref }}'
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  itk:
+    name: ITK ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: default
+            cmake_args: ''
+          - name: future-legacy-remove
+            cmake_args: '-DITK_LEGACY_REMOVE:BOOL=ON -DITK_FUTURE_LEGACY_REMOVE:BOOL=ON'
+    env:
+      ITK_REF: ${{ inputs.itk_ref || 'main' }}
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_COMPILERCHECK: content
+      CCACHE_NOHASHDIR: 'true'
+      CCACHE_SLOPPINESS: pch_defines,time_macros
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 2G
+      CMAKE_C_COMPILER_LAUNCHER: ccache
+      CMAKE_CXX_COMPILER_LAUNCHER: ccache
+      ExternalData_OBJECT_STORES: ${{ github.workspace }}/.ExternalData
+    steps:
+      - name: Checkout vxl
+        uses: actions/checkout@v5
+        with:
+          path: vxl
+          fetch-depth: 1
+
+      # Full commit history (no blobs) lets UpdateFromUpstream.sh find ITK's
+      # previous VXL import and merge on top of ITK's own edits to the subtree.
+      - name: Checkout ITK
+        uses: actions/checkout@v5
+        with:
+          repository: InsightSoftwareConsortium/ITK
+          ref: ${{ env.ITK_REF }}
+          path: ITK
+          fetch-depth: 0
+          filter: blob:none
+
+      - name: Set up Pixi
+        uses: prefix-dev/setup-pixi@v0.9.5
+        with:
+          manifest-path: ITK/pyproject.toml
+          environments: cxx
+
+      - name: Restore compiler cache
+        uses: actions/cache/restore@v5
+        with:
+          path: .ccache
+          key: ccache-${{ matrix.name }}-${{ github.sha }}
+          restore-keys: ccache-${{ matrix.name }}-
+
+      - name: Restore ExternalData
+        uses: actions/cache/restore@v5
+        with:
+          path: .ExternalData
+          key: externaldata-${{ hashFiles('ITK/**/*.cid') }}
+          restore-keys: externaldata-
+
+      - name: Build before and after importing vxl
+        run: |
+          git config --global user.name "vxl ITK CI"
+          git config --global user.email "vxl-itk-ci@users.noreply.github.com"
+          pixi run --manifest-path ITK/pyproject.toml -e cxx \
+            vxl/.github/scripts/itk-check.sh ITK vxl work ${{ matrix.cmake_args }}
+
+      - name: Save compiler cache
+        if: always()
+        uses: actions/cache/save@v5
+        with:
+          path: .ccache
+          key: ccache-${{ matrix.name }}-${{ github.sha }}
+
+      - name: Fetch ExternalData
+        run: |
+          for attempt in 1 2 3; do
+            pixi run --manifest-path ITK/pyproject.toml -e cxx \
+              cmake --build work/pr --target ITKData -- -k 0 && exit 0
+            echo "::warning::ExternalData fetch attempt ${attempt} of 3 failed"
+            sleep $((attempt * 30))
+          done
+          exit 1
+
+      - name: Save ExternalData
+        if: always()
+        uses: actions/cache/save@v5
+        with:
+          path: .ExternalData
+          key: externaldata-${{ hashFiles('ITK/**/*.cid') }}
+
+      - name: Test
+        run: pixi run --manifest-path ITK/pyproject.toml -e cxx ctest --test-dir work/pr -j4 --output-on-failure
